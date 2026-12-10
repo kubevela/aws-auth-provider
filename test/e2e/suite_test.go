@@ -25,17 +25,16 @@ import (
 	"crypto/x509"
 	_ "embed"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/oam-dev/cluster-gateway/credential-providers/api/v1alpha1"
+	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/leader"
 	"github.com/oam-dev/cluster-gateway/credential-providers/sdk/registration"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -76,6 +75,7 @@ var (
 	conn   *grpc.ClientConn
 	client v1alpha1.CredentialProviderClient
 	stopPF chan struct{}
+	cfg    *rest.Config
 )
 
 func TestE2E(t *testing.T) {
@@ -86,7 +86,8 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
-	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+	var err error
+	cfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
 	Expect(err).NotTo(HaveOccurred())
 	kube, err = kubernetes.NewForConfig(cfg)
@@ -115,17 +116,9 @@ var _ = BeforeSuite(func() {
 	}).Should(Succeed(), diagnostics)
 
 	By("port-forwarding to the leader")
-	// The leader advertises its own pod IP and its certificate is issued for that IP, so the
-	// client dials that pod and verifies the certificate against the IP, as cluster-gateway does.
-	pod, podIP := leaderPod()
-	local := portForward(cfg, pod)
-	secret, err := kube.CoreV1().Secrets(namespace).Get(ctx, registration.SecretName("aws"), metav1.GetOptions{})
-	Expect(err).NotTo(HaveOccurred())
-	pool := x509.NewCertPool()
-	Expect(pool.AppendCertsFromPEM(secret.Data[registration.KeyCA])).To(BeTrue(), "ca.crt holds no PEM certificate")
-	conn, err = grpc.NewClient(fmt.Sprintf("passthrough:///127.0.0.1:%d", local),
-		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{RootCAs: pool, ServerName: podIP, MinVersion: tls.VersionTLS12})))
-	Expect(err).NotTo(HaveOccurred())
+	// Every pod serves the shared certificate, issued for the Service name, so the client verifies
+	// it against that name and the registered CA, as cluster-gateway does through the Service.
+	conn = dialPod(leaderPod())
 	client = v1alpha1.NewCredentialProviderClient(conn)
 })
 
@@ -209,30 +202,49 @@ func deploymentReady(deployment string) func() bool {
 	}
 }
 
-// leaderPod returns the name and IP of the pod whose address is in the registration Secret.
-func leaderPod() (string, string) {
+// serviceHost is the name cluster-gateway dials: the registration endpoint without the port.
+var serviceHost = name + "." + namespace + ".svc"
+
+// leaderPod returns the name of the pod that holds the provider's Lease.
+func leaderPod() string {
 	GinkgoHelper()
-	secret, err := kube.CoreV1().Secrets(namespace).Get(ctx, registration.SecretName("aws"), metav1.GetOptions{})
+	lease, err := kube.CoordinationV1().Leases(namespace).Get(ctx, leader.LeaseName("aws"), metav1.GetOptions{})
 	Expect(err).NotTo(HaveOccurred())
-	endpoint := string(secret.Data[registration.KeyEndpoint])
-	host, port, err := net.SplitHostPort(endpoint)
-	Expect(err).NotTo(HaveOccurred(), "endpoint %q", endpoint)
-	Expect(port).To(Equal(strconv.Itoa(grpcPort)), "endpoint %q", endpoint)
-	Expect(net.ParseIP(host)).NotTo(BeNil(), "endpoint %q does not hold a pod IP", endpoint)
-	// The Deployment always exists; the chart renders the Service only with tls.secretName.
+	Expect(lease.Spec.HolderIdentity).NotTo(BeNil())
+	return *lease.Spec.HolderIdentity
+}
+
+// providerPods returns the names of the provider's pods.
+func providerPods() []string {
+	GinkgoHelper()
 	d, err := kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
 	Expect(err).NotTo(HaveOccurred())
 	pods, err := kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	Expect(err).NotTo(HaveOccurred())
+	var names []string
 	for _, p := range pods.Items {
-		if p.Status.PodIP == host {
-			return p.Name, host
+		if p.DeletionTimestamp == nil {
+			names = append(names, p.Name)
 		}
 	}
-	Fail("no provider pod has the advertised IP " + host)
-	return "", ""
+	return names
+}
+
+// dialPod port-forwards to pod and dials it over TLS, trusting the registered CA for serviceHost.
+// The port-forward stops at the end of the suite.
+func dialPod(pod string) *grpc.ClientConn {
+	GinkgoHelper()
+	local := portForward(cfg, pod)
+	secret, err := kube.CoreV1().Secrets(namespace).Get(ctx, registration.SecretName("aws"), metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	pool := x509.NewCertPool()
+	Expect(pool.AppendCertsFromPEM(secret.Data[registration.KeyCA])).To(BeTrue(), "ca.crt holds no PEM certificate")
+	c, err := grpc.NewClient(fmt.Sprintf("passthrough:///127.0.0.1:%d", local),
+		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{RootCAs: pool, ServerName: serviceHost, MinVersion: tls.VersionTLS12})))
+	Expect(err).NotTo(HaveOccurred())
+	return c
 }
 
 // portForward forwards a free local port to the provider's gRPC port on pod and returns the local port.
@@ -249,7 +261,9 @@ func portForward(cfg *rest.Config, pod string) uint16 {
 		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 	})
 
-	stopPF = make(chan struct{})
+	if stopPF == nil {
+		stopPF = make(chan struct{}) // closed in AfterSuite, which stops every forward
+	}
 	ready := make(chan struct{})
 	fw, err := portforward.New(dialer, []string{fmt.Sprintf("0:%d", grpcPort)}, stopPF, ready, GinkgoWriter, GinkgoWriter)
 	Expect(err).NotTo(HaveOccurred())

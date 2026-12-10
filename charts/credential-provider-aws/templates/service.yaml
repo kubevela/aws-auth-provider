@@ -1,5 +1,4 @@
-{{- /* cluster-gateway dials the Service only with tls.secretName; otherwise it dials the leader pod IP from the registration Secret. */}}
-{{- if include "credential-provider-aws.viaService" . }}
+{{- /* cluster-gateway dials this Service: the registration Secret advertises credential-provider-aws.<namespace>.svc:8443. */}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -16,4 +15,3 @@ spec:
       port: 8443
       targetPort: grpc
       protocol: TCP
-{{- end }}

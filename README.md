@@ -65,7 +65,7 @@ defaultIdentity: podIdentity
 ```
 
 - `allowedRoles` (required, not empty): the roles a config may name in `roleArn` and `accountRoleArn`. A request whose roles are not on the list is refused before any call to AWS. An entry must match the role ARN exactly. `{cluster}` in an entry is replaced with the name cluster-gateway uses for the spoke, so one entry can cover one role per cluster. An entry with `{cluster}` never matches when that name contains anything other than letters, digits, `.`, `_` and `-`. Every entry must be a role ARN (`arn:aws…:iam::<12-digit account>:role/<name>`, with `{cluster}` allowed in it) without leading or trailing spaces; the provider does not start otherwise, and the error names the entry and its index.
-- `defaultIdentity` (optional): `podIdentity` (the default) or `irsa`. The pod must have this identity, or the provider does not start.
+- `defaultIdentity` (optional): `podIdentity` (the default) or `irsa`. The pod must have this identity, or the provider does not start, and its log names the missing identity and how to fix it.
 
 Unknown keys are an error. The file is read once at start-up.
 
@@ -84,7 +84,9 @@ If neither is present, the provider does not start. It also does not start when 
 
 Each identity's credentials are cached and refreshed one minute before they expire. Each request to the Pod Identity agent or to STS for the IRSA exchange times out after 10 seconds.
 
-The health check retrieves credentials from every identity the pod has. It uses the cached credentials, so a broken identity shows in readiness when the cached credentials are next refreshed, not at once.
+The SDK caches the spoke credentials and descriptions by the cluster name and the hash of the config bytes. The identity a config resolves to depends only on those bytes and on `defaultIdentity`, which the provider reads once at start. So two configs that resolve to different identities never share an entry, and a new `defaultIdentity` restarts the pods (the settings checksum is on the pod template) with empty caches.
+
+The health check retrieves credentials from every identity the pod has. Every pod runs it every `healthCheckInterval`, and a pod whose check fails is not ready, so the Service stops sending calls to it. It uses the cached credentials, so a broken identity shows in readiness when the cached credentials are next refreshed, not at once.
 
 Before each role chain the provider retrieves the hub credentials itself. If that fails, the request fails as temporary (`UNAVAILABLE`) with the text `hub identity <name>: <error>`, whatever the error is, even an `AccessDenied` from the hub's own token exchange. It is never reported as a refusal, so cluster-gateway keeps serving the cached credentials of the spokes on that identity instead of dropping them.
 
@@ -178,7 +180,7 @@ The chart is in `charts/credential-provider-aws`. The image it points at by defa
 The chart creates the ServiceAccount `credential-provider-aws` in the install namespace. Bind the hub role to it in one of two ways:
 
 - **EKS Pod Identity.** Create a Pod Identity association for the ServiceAccount `credential-provider-aws` in the install namespace, pointing at the hub role. The chart does not create it.
-- **IRSA.** Set `irsa.roleArn` to the hub role. The chart adds the `eks.amazonaws.com/role-arn` annotation to the ServiceAccount.
+- **IRSA.** Set `irsa.roleArn` to the hub role. The chart adds the `eks.amazonaws.com/role-arn` annotation to the ServiceAccount. With IRSA only, also set `defaultIdentity: irsa`; see [Default identity](#default-identity).
 
 Bind the identity before you install. EKS injects the identity's environment variables only when a pod is created, and the provider exits when it finds no identity. The crash loop that follows restarts the container, not the pod, so it never picks up an identity bound later. If you bound it after installing, restart the pods:
 
@@ -198,9 +200,10 @@ allowedRoles:
   - arn:aws:iam::222222222222:role/vela-{cluster}
 ```
 
-For IRSA, add the hub role, and `AWS_REGION` when the pod has no Pod Identity association:
+For IRSA only, add the hub role, `defaultIdentity: irsa`, and `AWS_REGION` when the pod has no Pod Identity association:
 
 ```yaml
+defaultIdentity: irsa
 irsa:
   roleArn: arn:aws:iam::111111111111:role/vela-credential-provider
 extraEnv:
@@ -223,7 +226,7 @@ kubectl -n vela-system get pods -l app.kubernetes.io/name=credential-provider-aw
 kubectl -n vela-system get secret cluster-credential-provider-aws
 ```
 
-Every pod is ready once its process serves. The leader is the pod that holds the Lease `credential-provider-aws` (`kubectl -n vela-system get lease credential-provider-aws`). Once it has started, it writes the registration Secret `cluster-credential-provider-aws`, which tells cluster-gateway where the provider is and which config schema it accepts. The endpoint in it is the leader's own pod IP, so only the leader receives calls; see [Replicas](#replicas).
+Every ready pod serves calls. The leader is the pod that holds the Lease `credential-provider-aws` (`kubectl -n vela-system get lease credential-provider-aws`). It keeps the serving certificate in the Secret `credential-provider-aws-serving-cert`, and it writes the registration Secret `cluster-credential-provider-aws`, which tells cluster-gateway where the provider is and which config schema it accepts. The endpoint in it is the Service `credential-provider-aws.<namespace>.svc:8443`; see [Replicas](#replicas).
 
 ### Values
 
@@ -245,18 +248,18 @@ Every pod is ready once its process serves. The leader is the pod that holds the
 | `defaultIdentity` | `""` | `podIdentity`, `irsa` or empty. See [Default identity](#default-identity). |
 | `irsa.roleArn` | `""` | Hub role for IRSA. Sets the `eks.amazonaws.com/role-arn` annotation on the ServiceAccount. |
 | `serviceAccount.annotations` | `{}` | Extra annotations on the provider's ServiceAccount. |
-| `tls.secretName` | `""` | A Secret with the keys `tls.crt`, `tls.key` and `ca.crt`, mounted at `/etc/credential-provider-aws-tls`. The certificate must be valid for the DNS name `credential-provider-aws.<namespace>.svc`, and `ca.crt` must be present and not empty: some issuers leave it empty, and the provider then fails at start. cluster-gateway then dials that Service; see [Replicas](#replicas). Empty uses a self-signed certificate held in memory, issued for the pod IP the leader advertises. |
+| `tls.secretName` | `""` | A Secret with the keys `tls.crt`, `tls.key` and `ca.crt`, mounted at `/etc/credential-provider-aws-tls`. The certificate must be valid for the DNS name `credential-provider-aws.<namespace>.svc`, and `ca.crt` must be present and not empty: some issuers leave it empty, and the provider then fails at start. Every pod mounts it. Empty: the leader keeps a CA and a certificate in the Secret `credential-provider-aws-serving-cert`; see [Serving certificate](#serving-certificate). |
 | `networkPolicy.enabled` | `true` | Render a NetworkPolicy for the pods. See [Network policy](#network-policy). |
 | `networkPolicy.gatewayPodLabels` | `{}` | Labels of the cluster-gateway pods allowed to call the gRPC port. Empty allows any pod in the gateway namespace. |
-| `podDisruptionBudget.enabled` | `false` | Render a PodDisruptionBudget with `minAvailable: 1` when `replicas` is above 1. See [Disruption budget](#disruption-budget). |
-| `healthCheckInterval` | `30s` | How often the leader checks that its cloud identity works. |
+| `podDisruptionBudget.enabled` | `true` | Render a PodDisruptionBudget with `minAvailable: 1` when `replicas` is above 1. See [Disruption budget](#disruption-budget). |
+| `healthCheckInterval` | `30s` | How often every pod checks that its cloud identity works. A pod whose check fails is not ready. |
 | `resources` | requests `cpu: 50m`, `memory: 64Mi`; no limits | Container resource requests and limits. |
 | `nodeSelector` | `{}` | Node labels the pods must be scheduled on. |
 | `tolerations` | `[]` | Tolerations for the pods. |
 | `affinity` | `{}` | Affinity rules for the pods. |
 | `podAnnotations` | `{}` | Extra annotations on the pods. |
 | `extraEnv` | `[]` | Extra environment variables for the container. |
-| `terminationGracePeriodSeconds` | `30` | Seconds a pod gets to stop and hand the Lease back. Keep it above `leaderElection.renewDeadline` plus 5 seconds. |
+| `terminationGracePeriodSeconds` | `30` | Seconds a pod gets to stop and hand the Lease back. Keep it above `leaderElection.renewDeadline` plus 10 seconds (5 to drain, 5 to stop the servers). |
 
 The provider name (`aws`), the ports (8443 for gRPC, 8081 for health), the settings file path and the resource names (`credential-provider-aws`) are fixed.
 
@@ -266,13 +269,15 @@ Edit `allowedRoles` and run `helm upgrade` with the same values file. The settin
 
 ### Replicas
 
-The chart runs two pods by default. They elect a leader with the Lease `credential-provider-aws`; the other pod is a standby. Both pods are ready: readiness is a TCP check of the health port, so the Deployment is `Available`, and `helm --wait` and `kubectl rollout status` finish.
+The chart runs two pods by default, behind the ClusterIP Service `credential-provider-aws`. cluster-gateway dials the Service, so each of its connections reaches one ready pod, and every pod answers calls. The pods elect a leader with the Lease `credential-provider-aws`. The leader writes the registration Secret and keeps the serving certificate; it serves calls like the others.
 
-Only the leader receives calls. With the default self-signed certificate it writes its own pod IP (`--advertise-pod-ip`, from `POD_IP`) to the registration Secret, and the certificate is issued for that IP. cluster-gateway dials the endpoint in the registration, so it never picks a standby. A standby that is reached all the same answers `UNAVAILABLE`, and its certificate comes from a CA that is not in the registration. When the leader changes, the new leader writes its IP and CA, and cluster-gateway opens a new connection to it. The gRPC health service still reports `SERVING` only on the leader with a working identity; nothing routes on it.
+Readiness is the gRPC health service (`grpc.health.v1`) on the plaintext port 8081, with a native `grpc` probe. A pod reports `SERVING` while all three are true: its gRPC server accepts calls on port 8443, its serving certificate is loaded, and its last identity check passed. Otherwise it is not ready and the Service sends it no calls. The startup and liveness probes are TCP checks of port 8081, so an AWS outage makes the pods not ready but never restarts them.
 
-When the leader stops renewing the Lease (crash, deletion, drain, node failure), the standby takes it after one lease duration (15 seconds by default), or after about one retry period (2 seconds) when the leader stops cleanly and hands the Lease back.
+Each pod keeps its own caches and calls AWS for the spokes it is asked about. With two pods, a spoke can cost up to twice the STS and EKS calls; the answers do not depend on which pod gives them.
 
-With `tls.secretName`, the certificate is for the Service name, so cluster-gateway dials the Service `credential-provider-aws`, and the Service must send traffic only to the leader. Readiness then uses gRPC health, a standby is not ready on purpose, and more than one replica leaves the Deployment not `Available`: `helm --wait` and `kubectl rollout status` time out, and Argo CD, Flux and similar tools show the release as degraded although it works as intended. Set `replicas: 1` in that mode if that matters to you.
+When a pod stops, it reports `NOT_SERVING` at once, keeps answering for 5 seconds while the Service drops it, and then closes its connections. cluster-gateway then connects again through the Service and reaches another pod. When the leader stops, another pod takes the Lease within about one retry period (2 seconds) when the leader hands it back, or one lease duration (15 seconds) after a crash. A leader change does not change the registration, so cluster-gateway does not notice it.
+
+If every pod is not ready (for example, the hub identity fails everywhere), the Service has no endpoint. cluster-gateway serves the credentials it has cached, and spokes with nothing cached fail.
 
 With `replicas: 1`, a node failure takes longer. The pod is replaced only after the node is marked unreachable and the default 300-second toleration for `node.kubernetes.io/not-ready` and `node.kubernetes.io/unreachable` has run out: about 5 to 6 minutes in all. In that time cluster-gateway serves the credentials it has cached, and spokes with nothing cached fail. To shorten it, keep two replicas, or set shorter tolerations, so the pod is evicted sooner from a node that stops responding:
 
@@ -290,19 +295,35 @@ With `replicas: 1`, a node failure takes longer. The pod is replaced only after 
 
 ### Upgrades
 
-The Deployment uses a rolling update with `maxSurge: 1` and `maxUnavailable: 0`: a new pod starts, becomes ready as a standby, and only then an old pod stops. When the old pod was the leader, it hands the Lease back and a remaining pod takes it within about one retry period. During that change cluster-gateway serves the credentials it has cached; a spoke with nothing cached can fail for those seconds.
+The Deployment uses a rolling update with `maxSurge: 1` and `maxUnavailable: 0`: a new pod starts, becomes ready behind the Service, and only then an old pod stops. Calls in flight on the old pod finish; cluster-gateway then connects to a remaining pod.
 
-With `tls.secretName` the Deployment uses `Recreate` instead: a standby is not ready in that mode, so a rolling update would never finish.
-
-Upgrading from a chart version that dialed the Service removes the Service. Until the new leader writes its pod IP, cluster-gateway serves cached credentials.
+Upgrading from a chart version that advertised the leader's pod IP (`--advertise-pod-ip`) changes the registration endpoint to the Service and the CA to the one in the new serving certificate Secret. cluster-gateway opens a new connection when it sees the new registration. During the rollout an old pod still holds the Lease and still advertises its own pod IP, so cluster-gateway keeps calling it. The first new pod fills the serving certificate Secret itself, becomes ready, and the rollout goes on. When the last old pod stops, a new pod takes the Lease and registers the Service and the new CA, and cluster-gateway opens a new connection. If an old pod takes the Lease in between, it advertises its pod IP until it stops. In the seconds between the old leader stopping and the new registration, cluster-gateway serves cached credentials. The upgrade also adds the Service, the serving certificate Secret and the PodDisruptionBudget.
 
 ### Disruption budget
 
-The chart renders no PodDisruptionBudget by default. Set `podDisruptionBudget.enabled: true` for a budget of `minAvailable: 1` when `replicas` is above 1. Both pods are ready, so a node drain can evict one pod at a time. With `tls.secretName` only the leader is ready, so the budget never lets the leader be evicted, and draining its node hangs until someone deletes the pod by hand.
+The chart renders a PodDisruptionBudget with `minAvailable: 1` when `replicas` is above 1, so a node drain keeps one ready pod behind the Service. On Kubernetes 1.27 and later it sets `unhealthyPodEvictionPolicy: AlwaysAllow`, so a pod that is not ready (for example, during an identity outage) can always be evicted and a drain never hangs on it. Set `podDisruptionBudget.enabled: false` to render none.
+
+### Serving certificate
+
+Without `tls.secretName`, the chart creates the Secret `credential-provider-aws-serving-cert` empty, with `helm.sh/resource-policy: keep`. The first pod that starts fills it with a CA and a serving certificate for the Service names, the leader keeps it valid, and every pod loads the certificate from it and reloads it when it changes, without a restart. The registration Secret publishes the Secret's `ca.crt`, the CAs that cluster-gateway trusts.
+
+The leader renews the serving certificate (valid 1 year) when two thirds of its life have passed, with the same CA. It replaces the CA (valid 10 years) in three steps 10 minutes apart: first the new CA is trusted, then it signs, then the old CA is dropped. cluster-gateway never meets a certificate that it does not trust. See the SDK's README for the details.
+
+The Secret holds the CA key: anyone who can read it can issue a certificate that cluster-gateway trusts for this provider. Only the provider's ServiceAccount gets access to it from this chart. All pods share that ServiceAccount and each can become the leader, so each pod can read and update the Secret. Helm keeps the Secret on uninstall; delete it to start again with a new CA. If it is emptied, the leader starts again with a new CA, and the pods keep serving the certificate they loaded until the new one arrives.
+
+With `tls.secretName` (for example, a cert-manager Certificate), the chart creates no such Secret; every pod mounts yours and reloads it when it changes.
 
 ### Default identity
 
-When `defaultIdentity` is empty, the chart writes `irsa` to the settings file if `irsa.roleArn` is set, and `podIdentity` otherwise. The provider does not start when its default identity is one the pod does not have, so set `defaultIdentity` yourself when you bind IRSA through `serviceAccount.annotations` instead of `irsa.roleArn`, or when the pod has both identities and you want IRSA as the default.
+The default identity is EKS Pod Identity. When `defaultIdentity` is empty, the chart writes `podIdentity` to the settings file, also when `irsa.roleArn` is set. IRSA is used only for a spoke whose config sets `identity: irsa`, or for every spoke without `identity` when you set `defaultIdentity: irsa`.
+
+The provider does not start when its default identity is one the pod does not have. An install with IRSA only (`irsa.roleArn` set and no Pod Identity association) must set `defaultIdentity: irsa`. Otherwise the pods do not become ready, and the log says:
+
+```text
+defaultIdentity podIdentity is not available in this pod (available: irsa): an empty defaultIdentity means podIdentity; create an EKS Pod Identity association for the ServiceAccount, or set defaultIdentity to irsa
+```
+
+Set `defaultIdentity: irsa` also when you bind IRSA through `serviceAccount.annotations` instead of `irsa.roleArn`, or when the pod has both identities and you want IRSA as the default.
 
 ### The gateway's ServiceAccount
 
@@ -341,7 +362,7 @@ Treat the policy as a second line. The install namespace usually also holds othe
 
 ### Kubernetes access
 
-The chart grants the provider's ServiceAccount only what the provider uses. In the release namespace: `create` on Secrets, and `get` and `update` on the Secret `cluster-credential-provider-aws`; `get` on the Deployment `credential-provider-aws`; `create` on Leases, and `get` and `update` on the Lease `credential-provider-aws`. Cluster-wide: `create` on `tokenreviews`, to check callers. Kubernetes cannot limit `create` to a name, so a compromised provider could create new Secrets in the namespace, although it cannot read or change any other existing Secret.
+The chart grants the provider's ServiceAccount only what the provider uses. In the release namespace: `create` on Secrets, and `get` and `update` on the Secret `cluster-credential-provider-aws`; without `tls.secretName`, `get`, `list`, `watch` and `update` on the Secret `credential-provider-aws-serving-cert`; `get` on the Deployment `credential-provider-aws`; `create` on Leases, and `get` and `update` on the Lease `credential-provider-aws`. Cluster-wide: `create` on `tokenreviews`, to check callers. Kubernetes cannot limit `create` to a name, so a compromised provider could create new Secrets in the namespace, although it cannot read or change any other existing Secret.
 
 ### Uninstalling
 
@@ -349,7 +370,7 @@ The chart grants the provider's ServiceAccount only what the provider uses. In t
 helm uninstall credential-provider-aws -n vela-system
 ```
 
-This removes everything the chart created, including the Deployment. Kubernetes then removes the registration Secret `cluster-credential-provider-aws`, because the Deployment owns it. The Lease `credential-provider-aws` is not owned by anything and stays until you delete it. The IAM roles and any Pod Identity association are not touched.
+This removes everything the chart created, including the Deployment, except the Secret `credential-provider-aws-serving-cert`. Helm keeps that Secret because it holds the CA that cluster-gateway trusts. Delete it to start again with a new CA. Kubernetes then removes the registration Secret `cluster-credential-provider-aws`, because the Deployment owns it. The Lease `credential-provider-aws` is not owned by anything and stays until you delete it. The IAM roles and any Pod Identity association are not touched.
 
 ## Errors
 
@@ -362,11 +383,10 @@ Errors returned for AWS calls name the operation, the cluster and, when AWS sent
 | `--config-file` | none, required | Path of the settings file. |
 | `--name` | `aws` | Provider name, a DNS label. cluster-gateway refers to the provider by this name. |
 | `--allowed-caller` | none, required | The only username allowed to call, for example `system:serviceaccount:vela-system:kubevela-cluster-gateway`. |
-| `--advertise-pod-ip` | `false` | Advertise the IP in the `POD_IP` environment variable with the port of `--listen-address` (8443 by default), so cluster-gateway dials the leader pod itself. Not with `--advertise-address`. The chart sets it unless `tls.secretName` is set. |
 
 `--namespace` and `--deployment-name` must have a value at start-up. `--namespace` defaults to the pod's namespace, read from the ServiceAccount's mounted `namespace` file. `--deployment-name` defaults to the `DEPLOYMENT_NAME` environment variable, so set that variable (or the flag) in the Deployment. Positional arguments are refused.
 
-The remaining flags come from the SDK: `--namespace`, `--listen-address`, `--health-listen-address`, `--advertise-address`, `--deployment-name`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-file`, `--leader-elect-lease-duration`, `--leader-elect-renew-deadline`, `--leader-elect-retry-period` and `--health-check-interval`. Run `credential-provider-aws --help` for the full list, and see the SDK's README for the ports, RBAC and deployment.
+The flag `--advertise-pod-ip` of earlier versions is gone: the provider always advertises the Service. The remaining flags come from the SDK: `--namespace`, `--listen-address`, `--health-listen-address`, `--advertise-address`, `--deployment-name`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-file`, `--serving-cert-secret`, `--serving-cert-validity`, `--ca-validity`, `--shutdown-delay`, `--max-connection-age`, `--max-connection-age-grace`, `--leader-elect-lease-duration`, `--leader-elect-renew-deadline`, `--leader-elect-retry-period` and `--health-check-interval`. Run `credential-provider-aws --help` for the full list, and see the SDK's README for the ports, RBAC and deployment.
 
 ## Limits
 
@@ -437,9 +457,9 @@ The suite in `test/e2e` installs the chart on the cluster of the current kubecon
 
 It creates the namespace `credential-provider-aws-e2e` and a fake Pod Identity endpoint there: nginx serving fixed, fake AWS keys. It then checks that:
 
-- both default replicas become ready, and the registration Secret has its six keys and the leader's pod IP as its endpoint;
-- the leader holds and renews its Lease;
-- a call to the leader over TLS, checked against `ca.crt` from the Secret and the advertised pod IP, with a token for the gateway's ServiceAccount, gets through to the AWS call;
+- both default replicas become ready, and the registration Secret has its six keys, the Service as its endpoint and the serving certificate Secret's `ca.crt` as its CA;
+- one of the pods holds and renews the Lease;
+- a call to each pod over TLS, checked against `ca.crt` from the registration and the Service name, with a token for the gateway's ServiceAccount, gets through to the AWS call;
 - a call without a token, with a token of another ServiceAccount or with a token for another audience is refused;
 - a config that breaks the schema, or names a role outside `allowedRoles`, is refused;
 - a valid request fails at `sts:AssumeRole`, because AWS rejects the fake keys.

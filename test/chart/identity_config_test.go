@@ -80,7 +80,8 @@ var _ = Describe("settings ConfigMap", func() {
 		},
 		Entry("podIdentity by default", "", "podIdentity"),
 		Entry("irsa when set", "defaultIdentity: irsa\n", "irsa"),
-		Entry("irsa when irsa.roleArn is set and defaultIdentity is empty", "irsa:\n  roleArn: "+hubRole+"\n", "irsa"),
+		Entry("podIdentity when irsa.roleArn is set and defaultIdentity is empty", "irsa:\n  roleArn: "+hubRole+"\n", "podIdentity"),
+		Entry("irsa when set alongside irsa.roleArn", "irsa:\n  roleArn: "+hubRole+"\ndefaultIdentity: irsa\n", "irsa"),
 		Entry("podIdentity when set alongside irsa.roleArn", "irsa:\n  roleArn: "+hubRole+"\ndefaultIdentity: podIdentity\n", "podIdentity"),
 	)
 

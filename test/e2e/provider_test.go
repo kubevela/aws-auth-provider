@@ -92,9 +92,30 @@ var _ = Describe("credential-provider-aws on a cluster", func() {
 		Expect(s.Data).To(HaveKey(registration.KeyCapabilities))
 		Expect(s.Data).To(HaveKey(registration.KeySchema))
 		Expect(string(s.Data["identities"])).To(Equal("podIdentity"))
-		// leaderPod fails when the endpoint is not the IP of one of the provider's pods.
-		_, podIP := leaderPod()
-		Expect(string(s.Data[registration.KeyEndpoint])).To(Equal(net.JoinHostPort(podIP, strconv.Itoa(grpcPort))))
+		Expect(string(s.Data[registration.KeyEndpoint])).To(Equal(net.JoinHostPort(serviceHost, strconv.Itoa(grpcPort))))
+		// The registered CA is the bundle of the shared serving certificate Secret.
+		cert, err := kube.CoreV1().Secrets(namespace).Get(ctx, name+"-serving-cert", metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(s.Data[registration.KeyCA]).To(Equal(cert.Data["ca.crt"]))
+	})
+
+	It("answers on every pod, leader or not, with the registered CA", func() {
+		pods := providerPods()
+		Expect(pods).To(HaveLen(2))
+		for _, pod := range pods {
+			c := dialPod(pod)
+			// A call that fails in the provider's schema check needs no AWS, so it proves that the pod answers.
+			schemaCtx, cancelSchema := context.WithTimeout(withToken(token(gatewaySA, audience)), 30*time.Second)
+			noRegion := []byte(fmt.Sprintf(`{"clusterName":"e2e","roleArn":%q,"externalId":"e2e"}`, allowedRole))
+			_, err := v1alpha1.NewCredentialProviderClient(c).DescribeCluster(schemaCtx, &v1alpha1.DescribeClusterRequest{Cluster: "e2e-schema-" + pod, ConfigJson: noRegion})
+			cancelSchema()
+			Expect(status.Code(err)).To(Equal(codes.InvalidArgument), "pod %s: %v", pod, err)
+			callCtx, cancel := context.WithTimeout(withToken(token(gatewaySA, audience)), awsTimeout)
+			_, err = v1alpha1.NewCredentialProviderClient(c).DescribeCluster(callCtx, &v1alpha1.DescribeClusterRequest{Cluster: "e2e-" + pod, ConfigJson: config(allowedRole)})
+			cancel()
+			expectRejectedByAWS(err, "e2e-"+pod)
+			Expect(c.Close()).To(Succeed())
+		}
 	})
 
 	It("runs two ready replicas by default", func() {
@@ -107,8 +128,8 @@ var _ = Describe("credential-provider-aws on a cluster", func() {
 	It("holds its Lease", func() {
 		lease, err := kube.CoordinationV1().Leases(namespace).Get(ctx, leader.LeaseName("aws"), metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
-		pod, _ := leaderPod()
-		Expect(lease.Spec.HolderIdentity).To(HaveValue(Equal(pod)))
+		Expect(lease.Spec.HolderIdentity).NotTo(BeNil())
+		Expect(providerPods()).To(ContainElement(*lease.Spec.HolderIdentity))
 		Expect(lease.Spec.RenewTime).NotTo(BeNil())
 		renewed := lease.Spec.RenewTime.Time
 		Eventually(func() time.Time {
@@ -130,17 +151,18 @@ var _ = Describe("credential-provider-aws on a cluster", func() {
 		Expect(status.Code(err)).To(Equal(codes.Unauthenticated), "%v", err)
 	})
 
-	// The SDK's Authenticator answers Unauthenticated, not PermissionDenied, for a caller other than the allowed one.
+	// The SDK's Authenticator answers Unauthenticated, not PermissionDenied, for a caller other than the allowed one,
+	// and the message starts with "caller not allowed: " followed by the cause.
 	It("refuses a token of another ServiceAccount", func() {
 		err := getCredential(token(otherSA, audience), "e2e-other-sa", config(allowedRole), 30*time.Second)
 		Expect(status.Code(err)).To(Equal(codes.Unauthenticated), "%v", err)
-		Expect(status.Convert(err).Message()).To(Equal("caller not allowed"))
+		Expect(status.Convert(err).Message()).To(HavePrefix("caller not allowed: "))
 	})
 
 	It("refuses a token for another audience", func() {
 		err := getCredential(token(gatewaySA, "e2e-other-audience"), "e2e-other-audience", config(allowedRole), 30*time.Second)
 		Expect(status.Code(err)).To(Equal(codes.Unauthenticated), "%v", err)
-		Expect(status.Convert(err).Message()).To(Equal("caller not allowed"))
+		Expect(status.Convert(err).Message()).To(HavePrefix("caller not allowed: "))
 	})
 
 	It("refuses a config that breaks the schema", func() {

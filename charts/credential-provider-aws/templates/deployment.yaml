@@ -8,16 +8,11 @@ metadata:
 spec:
   replicas: {{ .Values.replicas | int }}
   strategy:
-    {{- if include "credential-provider-aws.viaService" . }}
-    {{- /* Behind the Service a standby is never ready, so a rolling update would never finish. */}}
-    type: Recreate
-    {{- else }}
-    {{- /* Every pod is ready, so a new pod joins as standby before an old one stops. */}}
+    {{- /* Every pod serves, so a new pod is ready and behind the Service before an old one stops. */}}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
-    {{- end }}
   selector:
     matchLabels:
       {{- include "credential-provider-aws.selectorLabels" . | nindent 6 }}
@@ -53,9 +48,6 @@ spec:
             - --leader-elect-renew-deadline={{ .Values.leaderElection.renewDeadline }}
             - --leader-elect-retry-period={{ .Values.leaderElection.retryPeriod }}
             - --health-check-interval={{ .Values.healthCheckInterval }}
-            {{- if not (include "credential-provider-aws.viaService" .) }}
-            - --advertise-pod-ip
-            {{- end }}
             {{- if .Values.tls.secretName }}
             - --tls-cert-file=/etc/credential-provider-aws-tls/tls.crt
             - --tls-key-file=/etc/credential-provider-aws-tls/tls.key
@@ -66,12 +58,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- if not (include "credential-provider-aws.viaService" .) }}
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            {{- end }}
             {{- /* The EKS pod identity webhook does not inject IRSA into a pod whose ServiceAccount
                    also has a Pod Identity association, so the chart wires IRSA itself. */}}
             {{- with .Values.irsa.roleArn }}
@@ -90,27 +76,19 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
-          {{- /* The health port listens within a second of the start; the delay keeps a normal start free of probe failures. */}}
+          {{- /* Startup and liveness check only that the process runs: a cloud outage must not restart the pods. */}}
           startupProbe:
             tcpSocket:
               port: 8081
             initialDelaySeconds: 2
             periodSeconds: 2
             failureThreshold: 15
-          {{- if include "credential-provider-aws.viaService" . }}
-          {{- /* The Service must reach only the leader: gRPC health is SERVING only on the leader with a working identity. */}}
+          {{- /* gRPC health is SERVING while this pod accepts calls, has its serving certificate and its cloud
+                 identity check passes. The Service sends calls only to ready pods. */}}
           readinessProbe:
             grpc:
               port: 8081
-          {{- else }}
-          {{- /* Ready means the process serves. Traffic still reaches only the leader: it advertises its own pod IP in
-                 the registration Secret, and a standby answers UNAVAILABLE and has a certificate cluster-gateway does not trust. */}}
-          readinessProbe:
-            tcpSocket:
-              port: 8081
             periodSeconds: 5
-          {{- end }}
-          {{- /* gRPC health is NOT_SERVING on a standby on purpose, so liveness is TCP. */}}
           livenessProbe:
             tcpSocket:
               port: 8081

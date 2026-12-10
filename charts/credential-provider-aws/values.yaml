@@ -21,9 +21,9 @@ gateway:
 # The chart refuses keys it sets itself (app.kubernetes.io/name, instance, version, managed-by, helm.sh/chart).
 commonLabels: {}
 
-# Number of pods. Every pod is ready and only the leader serves: it advertises its own pod IP in the
-# registration Secret. With tls.secretName cluster-gateway dials the Service instead, only the leader is
-# ready, and more than 1 leaves the Deployment looking degraded.
+# Number of pods. Every pod serves behind the Service credential-provider-aws, which cluster-gateway dials.
+# A pod is ready while it accepts calls, has its serving certificate and its cloud identity works. The
+# leader of the Lease also writes the registration Secret and keeps the serving certificate Secret.
 replicas: 2
 
 leaderElection:
@@ -36,7 +36,10 @@ leaderElection:
 
 # Required: at least one IAM role ARN the provider may assume; may contain {cluster}.
 allowedRoles: []
-# podIdentity or irsa; empty means irsa when irsa.roleArn is set, else podIdentity.
+# Hub identity for a spoke whose config sets no identity: podIdentity or irsa; empty means podIdentity.
+# IRSA is used only for a spoke with identity: irsa, or for every spoke without identity when this is irsa. With IRSA only
+# (irsa.roleArn and no Pod Identity association), set irsa here: otherwise the provider does not start,
+# and its log says that the default identity podIdentity is not available in the pod.
 defaultIdentity: ""
 
 irsa:
@@ -51,9 +54,9 @@ serviceAccount:
   annotations: {}
 
 tls:
-  # Secret with tls.crt, tls.key and a non-empty ca.crt; the certificate must be valid for
-  # credential-provider-aws.<namespace>.svc, and cluster-gateway then dials that Service. Empty uses a
-  # self-signed certificate held in memory, issued for the pod IP the leader advertises.
+  # Secret with tls.crt, tls.key and a non-empty ca.crt (for example from cert-manager); the certificate
+  # must be valid for credential-provider-aws.<namespace>.svc. Every pod mounts it. Empty: the chart gives
+  # the Secret credential-provider-aws-serving-cert empty, and the leader keeps a CA and a certificate in it.
   secretName: ""
 
 networkPolicy:
@@ -63,11 +66,11 @@ networkPolicy:
   gatewayPodLabels: {}
 
 podDisruptionBudget:
-  # Render a PodDisruptionBudget (minAvailable 1); it renders only when enabled and replicas is above 1.
-  # With tls.secretName only the leader is ready, so draining the leader's node hangs until the pod is deleted.
-  enabled: false
+  # Render a PodDisruptionBudget (minAvailable 1, unhealthyPodEvictionPolicy AlwaysAllow); it renders only
+  # when enabled and replicas is above 1. A drain then keeps one ready pod behind the Service.
+  enabled: true
 
-# How often the leader checks that its cloud identity works.
+# How often every pod checks that its cloud identity works; a pod whose check fails is not ready.
 healthCheckInterval: 30s
 # Container resource requests and limits; the requests keep the pod out of the BestEffort class.
 resources:

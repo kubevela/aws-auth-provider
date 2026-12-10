@@ -1,4 +1,5 @@
-{{- $identity := .Values.defaultIdentity | default (ternary "irsa" "podIdentity" (not (empty .Values.irsa.roleArn))) }}
+{{- /* Pod Identity is the default; IRSA is the default only when defaultIdentity says irsa. */}}
+{{- $identity := .Values.defaultIdentity | default "podIdentity" }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

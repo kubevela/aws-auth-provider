@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -58,14 +57,10 @@ func main() {
 // build parses the flags, loads the settings and the identities, and returns what main passes to sdk.Run.
 func build(args []string, getenv func(string) string) (sdk.Provider, sdk.Options, error) {
 	o := sdk.Options{Name: "aws"}
-	var (
-		configFile     string
-		advertisePodIP bool
-	)
+	var configFile string
 	fs := pflag.NewFlagSet("credential-provider-aws", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&configFile, "config-file", "", "path of the settings file (allowedRoles, defaultIdentity)")
-	fs.BoolVar(&advertisePodIP, "advertise-pod-ip", false, "advertise the pod IP from env POD_IP and the port of --listen-address, so cluster-gateway dials the leader pod itself; not with --advertise-address")
 	sdk.BindFlags(fs, &o)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
@@ -79,13 +74,6 @@ func build(args []string, getenv func(string) string) (sdk.Provider, sdk.Options
 	if configFile == "" {
 		return nil, sdk.Options{}, errors.New("--config-file is required")
 	}
-	if advertisePodIP {
-		addr, err := podAddress(o, getenv)
-		if err != nil {
-			return nil, sdk.Options{}, err
-		}
-		o.AdvertiseAddress = addr
-	}
 	settings, err := provider.LoadSettings(configFile)
 	if err != nil {
 		return nil, sdk.Options{}, err
@@ -96,32 +84,16 @@ func build(args []string, getenv func(string) string) (sdk.Provider, sdk.Options
 	}
 	names := provider.IdentityNames(identities)
 	if _, ok := identities[settings.DefaultIdentity]; !ok {
-		return nil, sdk.Options{}, fmt.Errorf("defaultIdentity %s is not available in this pod (available: %s)", settings.DefaultIdentity, strings.Join(names, ","))
+		return nil, sdk.Options{}, fmt.Errorf("defaultIdentity %s is not available in this pod (available: %s): %s", settings.DefaultIdentity, strings.Join(names, ","), defaultIdentityHint[settings.DefaultIdentity])
 	}
 	o.ExtraRegistrationData = map[string]string{"identities": strings.Join(names, ",")}
 	return provider.New(settings, identities, provider.NewClients(), clock.RealClock{}), o, nil
 }
 
-// podAddress returns the pod IP joined with the port of the gRPC listen address (default 8443).
-// The leader writes it to the registration Secret, so only the leader receives calls, and the
-// self-signed serving certificate is issued for that IP.
-func podAddress(o sdk.Options, getenv func(string) string) (string, error) {
-	if o.AdvertiseAddress != "" {
-		return "", errors.New("--advertise-pod-ip and --advertise-address cannot be set together")
-	}
-	ip := net.ParseIP(getenv("POD_IP"))
-	if ip == nil {
-		return "", fmt.Errorf("--advertise-pod-ip needs env POD_IP to hold an IP address, got %q", getenv("POD_IP"))
-	}
-	port := "8443"
-	if o.ListenAddress != "" {
-		_, p, err := net.SplitHostPort(o.ListenAddress)
-		if err != nil || p == "" {
-			return "", fmt.Errorf("--listen-address %q must be host:port or :port", o.ListenAddress)
-		}
-		port = p
-	}
-	return net.JoinHostPort(ip.String(), port), nil
+// defaultIdentityHint tells the operator how to fix a default identity the pod does not have.
+var defaultIdentityHint = map[string]string{
+	provider.IdentityPodIdentity: "an empty defaultIdentity means podIdentity; create an EKS Pod Identity association for the ServiceAccount, or set defaultIdentity to irsa",
+	provider.IdentityIRSA:        "set irsa.roleArn in the chart (env AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE), or set defaultIdentity to podIdentity",
 }
 
 // usage is the error build returns for --help: its text is the flag usage only, and it is pflag.ErrHelp.

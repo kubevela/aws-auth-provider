@@ -11,7 +11,7 @@ Still to do in AWS:
     - {{ . }}
 {{- end }}
 
-See the pods. {{ if include "credential-provider-aws.viaService" . }}The leader is the one that is ready{{ else }}All are ready; the leader holds the Lease credential-provider-aws{{ end }}:
+See the pods. Every ready pod serves; the leader holds the Lease credential-provider-aws{{ if not .Values.tls.secretName }} and keeps the serving certificate in the Secret {{ include "credential-provider-aws.servingCertSecret" . }}{{ end }}:
   kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/name=credential-provider-aws,app.kubernetes.io/instance={{ .Release.Name }}
 
 See the registration Secret the leader writes for cluster-gateway:

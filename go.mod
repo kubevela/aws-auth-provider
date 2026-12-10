@@ -2,7 +2,7 @@ module github.com/kubevela/aws-auth-provider
 
 go 1.27.1
 
-replace github.com/oam-dev/cluster-gateway/credential-providers => github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261204052232-7c850176ad03
+replace github.com/oam-dev/cluster-gateway/credential-providers => github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261210082148-b02614962941
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.49.0

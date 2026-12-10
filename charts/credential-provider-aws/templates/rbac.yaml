@@ -13,6 +13,13 @@ rules:
     resources: [secrets]
     resourceNames: [cluster-credential-provider-aws]
     verbs: [get, update]
+  {{- if not .Values.tls.secretName }}
+  {{- /* The chart gives this Secret empty, so the provider never creates it; list and watch use a metadata.name field selector. */}}
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "credential-provider-aws.servingCertSecret" . }}]
+    verbs: [get, list, watch, update]
+  {{- end }}
   - apiGroups: [apps]
     resources: [deployments]
     resourceNames: [{{ include "credential-provider-aws.name" . }}]

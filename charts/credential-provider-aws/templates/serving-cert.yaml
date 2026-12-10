@@ -1,0 +1,17 @@
+{{- if not .Values.tls.secretName }}
+{{- $name := include "credential-provider-aws.servingCertSecret" . }}
+{{- if not (lookup "v1" "Secret" .Release.Namespace $name) }}
+{{- /* Given empty, so the provider needs no create permission for it; the leader fills it and keeps it valid.
+       Kept on upgrade and uninstall: it holds the CA that cluster-gateway trusts. Delete it to start with a new CA. */}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "credential-provider-aws.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+{{- end }}
+{{- end }}

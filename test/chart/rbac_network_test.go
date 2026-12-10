@@ -17,6 +17,8 @@ limitations under the License.
 package chart_test
 
 import (
+	"slices"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -58,20 +60,32 @@ func serviceAccountSubject(namespace string) []rbacv1.Subject {
 }
 
 var _ = Describe("RBAC", func() {
-	It("gives the Role exactly the Secret, Deployment and Lease rules", func() {
-		role := as[rbacv1.Role](renderOK(name, minimal).one("Role", name))
-		Expect(role.Namespace).To(Equal("vela-system"))
-		Expect(role.Rules).To(Equal([]rbacv1.PolicyRule{
-			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create"}},
-			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "update"},
-				ResourceNames: []string{"cluster-credential-provider-aws"}},
-			{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get"},
-				ResourceNames: []string{name}},
-			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create"}},
-			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"get", "update"},
-				ResourceNames: []string{name}},
-		}))
-	})
+	secretRules := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "update"},
+			ResourceNames: []string{"cluster-credential-provider-aws"}},
+	}
+	otherRules := []rbacv1.PolicyRule{
+		{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get"},
+			ResourceNames: []string{name}},
+		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create"}},
+		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"get", "update"},
+			ResourceNames: []string{name}},
+	}
+
+	DescribeTable("gives the Role exactly the Secret, Deployment and Lease rules",
+		func(values string, extra []rbacv1.PolicyRule) {
+			role := as[rbacv1.Role](renderOK(name, minimal+values).one("Role", name))
+			Expect(role.Namespace).To(Equal("vela-system"))
+			want := append(append(append([]rbacv1.PolicyRule{}, secretRules...), extra...), otherRules...)
+			Expect(role.Rules).To(Equal(want))
+		},
+		Entry("with get, list, watch and update on the serving certificate Secret by default", "", []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "update"},
+				ResourceNames: []string{servingCertSecret}},
+		}),
+		Entry("without it when tls.secretName gives the certificate", tlsValues, nil),
+	)
 
 	It("binds the Role to the provider's ServiceAccount", func() {
 		binding := as[rbacv1.RoleBinding](renderOK(name, minimal).one("RoleBinding", name))
@@ -110,7 +124,7 @@ var _ = Describe("RBAC", func() {
 		Expect(as[rbacv1.ClusterRoleBinding](objs.one("ClusterRoleBinding", name+"-hub-system")).Subjects).To(Equal(serviceAccountSubject("hub-system")))
 	})
 
-	It("has no wildcard and no list, watch, patch or delete in any rule", func() {
+	It("has no wildcard, no patch or delete, and list or watch only on the named serving certificate Secret", func() {
 		objs := renderOK(name, minimal)
 		var rules []rbacv1.PolicyRule
 		for _, obj := range ofKind(objs, "Role") {
@@ -121,7 +135,10 @@ var _ = Describe("RBAC", func() {
 		}
 		Expect(rules).NotTo(BeEmpty())
 		for _, rule := range rules {
-			Expect(rule.Verbs).NotTo(ContainElement(BeElementOf("*", "list", "watch", "patch", "delete")))
+			Expect(rule.Verbs).NotTo(ContainElement(BeElementOf("*", "patch", "delete")))
+			if slices.ContainsFunc(rule.Verbs, func(v string) bool { return v == "list" || v == "watch" }) {
+				Expect(rule.ResourceNames).To(Equal([]string{servingCertSecret}))
+			}
 			Expect(rule.Resources).NotTo(ContainElement("*"))
 			Expect(rule.APIGroups).NotTo(ContainElement("*"))
 		}
@@ -129,17 +146,32 @@ var _ = Describe("RBAC", func() {
 })
 
 var _ = Describe("Service", func() {
-	It("is not rendered by default: cluster-gateway dials the leader pod IP", func() {
-		Expect(ofKind(renderOK(name, minimal), "Service")).To(BeEmpty())
+	DescribeTable("exposes only the gRPC port as a ClusterIP Service, which cluster-gateway dials",
+		func(values string) {
+			svc := as[corev1.Service](renderOK(name, minimal+values).one("Service", name))
+			Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
+			Expect(svc.Spec.Ports).To(HaveLen(1))
+			Expect(svc.Spec.Ports[0].Port).To(BeEquivalentTo(8443))
+			Expect(svc.Spec.Ports[0].TargetPort).To(Equal(intstr.FromString("grpc")))
+			Expect(svc.Spec.Selector).To(Equal(selectorLabels(name)))
+		},
+		Entry("by default", ""),
+		Entry("with tls.secretName", tlsValues),
+	)
+})
+
+var _ = Describe("serving certificate Secret", func() {
+	It("is given empty and kept, so the provider needs no create for it", func() {
+		s := as[corev1.Secret](renderOK(name, minimal).one("Secret", servingCertSecret))
+		Expect(s.Namespace).To(Equal("vela-system"))
+		Expect(s.Data).To(BeEmpty())
+		Expect(s.StringData).To(BeEmpty())
+		Expect(s.Annotations).To(HaveKeyWithValue("helm.sh/resource-policy", "keep"))
+		Expect(s.Type).To(Equal(corev1.SecretTypeOpaque))
 	})
 
-	It("exposes only the gRPC port as a ClusterIP Service with tls.secretName", func() {
-		svc := as[corev1.Service](renderOK(name, minimal+"tls:\n  secretName: provider-tls\n").one("Service", name))
-		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
-		Expect(svc.Spec.Ports).To(HaveLen(1))
-		Expect(svc.Spec.Ports[0].Port).To(BeEquivalentTo(8443))
-		Expect(svc.Spec.Ports[0].TargetPort).To(Equal(intstr.FromString("grpc")))
-		Expect(svc.Spec.Selector).To(Equal(selectorLabels(name)))
+	It("is not rendered with tls.secretName", func() {
+		Expect(ofKind(renderOK(name, minimal+tlsValues), "Secret")).To(BeEmpty())
 	})
 })
 
@@ -197,14 +229,23 @@ var _ = Describe("PodDisruptionBudget", func() {
 			Expect(pdb.Name).To(Equal(name))
 			Expect(pdb.Spec.MinAvailable).To(Equal(ptrTo(intstr.FromInt32(1))))
 			Expect(pdb.Spec.MaxUnavailable).To(BeNil())
+			Expect(pdb.Spec.UnhealthyPodEvictionPolicy).To(Equal(ptrTo(policyv1.AlwaysAllow)))
 			Expect(pdb.Spec.Selector).To(Equal(&metav1.LabelSelector{MatchLabels: selectorLabels(name)}))
 		},
-		Entry("none by default", "", false),
+		Entry("one by default", "", true),
 		Entry("one when enabled with the default replicas", "podDisruptionBudget:\n  enabled: true\n", true),
 		Entry("none when enabled with replicas 1", "podDisruptionBudget:\n  enabled: true\nreplicas: 1\n", false),
-		Entry("none with replicas 2 when not enabled", "replicas: 2\n", false),
+		Entry("none with replicas 2 when not enabled", "replicas: 2\npodDisruptionBudget:\n  enabled: false\n", false),
 		Entry("one when enabled with replicas 2", "podDisruptionBudget:\n  enabled: true\nreplicas: 2\n", true),
 	)
+
+	It("leaves out unhealthyPodEvictionPolicy before Kubernetes 1.27", func() {
+		objs, err := helmTemplate(name, "vela-system", minimal, "--kube-version", "1.26.0")
+		Expect(err).NotTo(HaveOccurred())
+		pdbs := ofKind(objs, "PodDisruptionBudget")
+		Expect(pdbs).To(HaveLen(1))
+		Expect(as[policyv1.PodDisruptionBudget](pdbs[0]).Spec.UnhealthyPodEvictionPolicy).To(BeNil())
+	})
 })
 
 func ptrTo[T any](v T) *T { return &v }

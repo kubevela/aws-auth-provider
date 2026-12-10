@@ -96,12 +96,20 @@ var _ = Describe("build", func() {
 		Expect(err).To(MatchError(ContainSubstring("--config-file")))
 	})
 
-	It("refuses a default identity the pod does not have", func() {
-		setPodIdentity()
-		settings = writeSettings("allowedRoles:\n- arn:aws:iam::222222222222:role/vela-{cluster}\ndefaultIdentity: irsa\n")
-		_, _, err := build(args(), getenv)
-		Expect(err).To(MatchError("defaultIdentity irsa is not available in this pod (available: podIdentity)"))
-	})
+	DescribeTable("refuses a default identity the pod does not have, naming the fix",
+		func(setIdentity func(), defaultIdentity, want string) {
+			setIdentity()
+			settings = writeSettings("allowedRoles:\n- arn:aws:iam::222222222222:role/vela-{cluster}\n" + defaultIdentity)
+			_, _, err := build(args(), getenv)
+			Expect(err).To(MatchError(want))
+		},
+		Entry("irsa set, only Pod Identity in the pod", setPodIdentity, "defaultIdentity: irsa\n",
+			"defaultIdentity irsa is not available in this pod (available: podIdentity): "+
+				"set irsa.roleArn in the chart (env AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE), or set defaultIdentity to podIdentity"),
+		Entry("empty, so podIdentity, with only IRSA in the pod", setIRSA, "",
+			"defaultIdentity podIdentity is not available in this pod (available: irsa): "+
+				"an empty defaultIdentity means podIdentity; create an EKS Pod Identity association for the ServiceAccount, or set defaultIdentity to irsa"),
+	)
 
 	It("returns the error from provider.Identities when no identity is in the environment", func() {
 		_, wantErr := provider.Identities(getenv)
@@ -110,39 +118,18 @@ var _ = Describe("build", func() {
 		Expect(err).To(MatchError(wantErr.Error()))
 	})
 
-	It("leaves the advertise address to the SDK default without --advertise-pod-ip", func() {
+	It("leaves the advertise address to the SDK default, the Service", func() {
 		setPodIdentity()
-		env["POD_IP"] = "10.0.14.202"
 		_, o, err := build(args(), getenv)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(o.AdvertiseAddress).To(BeEmpty())
 	})
 
-	DescribeTable("advertises the pod IP with --advertise-pod-ip",
-		func(podIP string, extra []string, want string) {
-			setPodIdentity()
-			env["POD_IP"] = podIP
-			_, o, err := build(args(append([]string{"--advertise-pod-ip"}, extra...)...), getenv)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(o.AdvertiseAddress).To(Equal(want))
-		},
-		Entry("IPv4 on the default port", "10.0.14.202", nil, "10.0.14.202:8443"),
-		Entry("IPv6 in brackets", "fd00:10::7", nil, "[fd00:10::7]:8443"),
-		Entry("the port of --listen-address", "10.0.14.202", []string{"--listen-address=:9443"}, "10.0.14.202:9443"),
-	)
-
-	DescribeTable("refuses --advertise-pod-ip it cannot honour",
-		func(podIP string, extra []string, want string) {
-			setPodIdentity()
-			env["POD_IP"] = podIP
-			_, _, err := build(args(append([]string{"--advertise-pod-ip"}, extra...)...), getenv)
-			Expect(err).To(MatchError(ContainSubstring(want)))
-		},
-		Entry("POD_IP unset", "", nil, `needs env POD_IP to hold an IP address, got ""`),
-		Entry("POD_IP not an IP", "pod-a", nil, `got "pod-a"`),
-		Entry("with --advertise-address", "10.0.14.202", []string{"--advertise-address=p.example:443"}, "cannot be set together"),
-		Entry("a listen address without a port", "10.0.14.202", []string{"--listen-address=10.0.0.1"}, "must be host:port or :port"),
-	)
+	It("refuses the removed --advertise-pod-ip flag", func() {
+		setPodIdentity()
+		_, _, err := build(args("--advertise-pod-ip"), getenv)
+		Expect(err).To(MatchError(ContainSubstring("advertise-pod-ip")))
+	})
 
 	It("returns only the usage for --help", func() {
 		_, _, err := build([]string{"--help"}, getenv)

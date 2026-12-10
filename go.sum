@@ -118,8 +118,8 @@ github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 h1:B+8ClL/kCQkRiU82d9xajR
 github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3/go.mod h1:NbCUVmiS4foBGBHOYlCT25+YmGpJ32dZPi75pGEUpj4=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 h1:5VipnvEpbqr2gA2VbM+nYVbkIF28c5ZQfqCBQ5g2xfk=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0/go.mod h1:Hyl3n6Twe1hvtd9XUXDec4pTvgMSEixRuQKPTMH2bNs=
-github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261204052232-7c850176ad03 h1:OG0dqWPVHSOdKoph8PBEeO4DrWiMJU+7wl30L1m1gVQ=
-github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261204052232-7c850176ad03/go.mod h1:T0546SCob9OfIeGYG35JXxYQty4cqqXgR8Nhz/wTGvs=
+github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261210082148-b02614962941 h1:F2tJXgMMJKq1DBOGGa1Db2UoKf5u0yTGvXTx0oVAi48=
+github.com/guidewire-oss/cluster-gateway/credential-providers v0.0.0-20261210082148-b02614962941/go.mod h1:T0546SCob9OfIeGYG35JXxYQty4cqqXgR8Nhz/wTGvs=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/joshdk/go-junit v1.0.0 h1:S86cUKIdwBHWwA6xCmFlf3RTLfVXYQfvanM5Uh+K6GE=

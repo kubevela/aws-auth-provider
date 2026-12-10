@@ -8,6 +8,11 @@ metadata:
     {{- include "credential-provider-aws.labels" . | nindent 4 }}
 spec:
   minAvailable: 1
+  {{- /* A pod that is not ready (its cloud identity fails) may always be evicted, so a drain never hangs on it.
+         The field is on by default from Kubernetes 1.27. */}}
+  {{- if semverCompare ">=1.27.0-0" .Capabilities.KubeVersion.Version }}
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  {{- end }}
   selector:
     matchLabels:
       {{- include "credential-provider-aws.selectorLabels" . | nindent 6 }}

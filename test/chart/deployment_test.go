@@ -47,8 +47,8 @@ func container(values string) corev1.Container {
 	return containers[0]
 }
 
-// serviceArgs are the arguments with tls.secretName, where cluster-gateway dials the Service.
-var serviceArgs = []string{
+// defaultArgs are the arguments by default; tls.secretName adds the three file flags.
+var defaultArgs = []string{
 	"--config-file=/etc/credential-provider-aws/config.yaml",
 	"--name=aws",
 	"--namespace=vela-system",
@@ -60,10 +60,10 @@ var serviceArgs = []string{
 	"--health-check-interval=30s",
 }
 
-// defaultArgs add --advertise-pod-ip: the leader advertises its own pod IP.
-var defaultArgs = append(append([]string{}, serviceArgs...), "--advertise-pod-ip")
-
-const tlsValues = "tls:\n  secretName: provider-tls\n"
+const (
+	tlsValues         = "tls:\n  secretName: provider-tls\n"
+	servingCertSecret = "credential-provider-aws-serving-cert"
+)
 
 var _ = Describe("Deployment", func() {
 	It("runs two replicas with a surge-only rolling update under the provider's ServiceAccount", func() {
@@ -135,10 +135,10 @@ var _ = Describe("Deployment", func() {
 		func(values string, want []corev1.EnvVar) {
 			Expect(container(minimal + values).Env).To(Equal(want))
 		},
-		Entry("POD_NAME and POD_IP from the pod", "", []corev1.EnvVar{podName(), podIP()}),
-		Entry("only POD_NAME with tls.secretName", tlsValues, []corev1.EnvVar{podName()}),
+		Entry("POD_NAME from the pod", "", []corev1.EnvVar{podName()}),
+		Entry("POD_NAME with tls.secretName", tlsValues, []corev1.EnvVar{podName()}),
 		Entry("extraEnv appended", "extraEnv:\n  - name: AWS_REGION\n    value: eu-west-1\n",
-			[]corev1.EnvVar{podName(), podIP(), {Name: "AWS_REGION", Value: "eu-west-1"}}),
+			[]corev1.EnvVar{podName(), {Name: "AWS_REGION", Value: "eu-west-1"}}),
 	)
 
 	It("exposes the gRPC and health ports", func() {
@@ -150,7 +150,7 @@ var _ = Describe("Deployment", func() {
 
 	tcpHealth := corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8081)}}
 
-	DescribeTable("starts and stays alive through TCP on the health port",
+	DescribeTable("starts and stays alive through TCP, and is ready through gRPC health, on the health port",
 		func(values string) {
 			c := container(minimal + values)
 			Expect(c.StartupProbe).To(Equal(&corev1.Probe{
@@ -160,27 +160,26 @@ var _ = Describe("Deployment", func() {
 				FailureThreshold:    15,
 			}))
 			Expect(c.LivenessProbe).To(Equal(&corev1.Probe{ProbeHandler: tcpHealth}))
+			Expect(c.ReadinessProbe).To(Equal(&corev1.Probe{
+				ProbeHandler:  corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 8081}},
+				PeriodSeconds: 5,
+			}))
 		},
 		Entry("by default", ""),
 		Entry("with tls.secretName", tlsValues),
 	)
 
-	It("is ready through TCP on the health port by default, so a standby is ready too", func() {
-		Expect(container(minimal).ReadinessProbe).To(Equal(&corev1.Probe{ProbeHandler: tcpHealth, PeriodSeconds: 5}))
-	})
-
-	It("is ready through gRPC health with tls.secretName, so only the leader is behind the Service", func() {
-		Expect(container(minimal + tlsValues).ReadinessProbe).To(Equal(&corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 8081}},
-		}))
-	})
-
-	It("runs with Recreate and advertises the Service with tls.secretName", func() {
-		d := deployment(minimal + tlsValues)
-		Expect(d.Spec.Strategy.Type).To(Equal(appsv1.RecreateDeploymentStrategyType))
-		Expect(d.Spec.Strategy.RollingUpdate).To(BeNil())
-		Expect(d.Spec.Template.Spec.Containers[0].Args).NotTo(ContainElement("--advertise-pod-ip"))
-	})
+	DescribeTable("rolls out with a surge and never advertises a pod IP",
+		func(values string) {
+			d := deployment(minimal + values)
+			Expect(d.Spec.Strategy.Type).To(Equal(appsv1.RollingUpdateDeploymentStrategyType))
+			Expect(d.Spec.Strategy.RollingUpdate.MaxSurge).To(Equal(ptrTo(intstr.FromInt32(1))))
+			Expect(d.Spec.Strategy.RollingUpdate.MaxUnavailable).To(Equal(ptrTo(intstr.FromInt32(0))))
+			Expect(d.Spec.Template.Spec.Containers[0].Args).NotTo(ContainElement("--advertise-pod-ip"))
+		},
+		Entry("by default", ""),
+		Entry("with tls.secretName", tlsValues),
+	)
 
 	It("runs locked down", func() {
 		Expect(container(minimal).SecurityContext).To(Equal(&corev1.SecurityContext{
@@ -216,7 +215,6 @@ var _ = Describe("Deployment", func() {
 			c := d.Spec.Template.Spec.Containers[0]
 			Expect(c.Env).To(Equal([]corev1.EnvVar{
 				podName(),
-				podIP(),
 				{Name: "AWS_ROLE_ARN", Value: hubRole},
 				{Name: "AWS_WEB_IDENTITY_TOKEN_FILE", Value: tokenDir + "/token"},
 			}))
@@ -296,7 +294,7 @@ var _ = Describe("Deployment", func() {
 		It("mounts the Secret and passes the three files when tls.secretName is set", func() {
 			d := deployment(minimal + tlsValues)
 			c := d.Spec.Template.Spec.Containers[0]
-			Expect(c.Args).To(Equal(append(append([]string{}, serviceArgs...), tlsArgs...)))
+			Expect(c.Args).To(Equal(append(append([]string{}, defaultArgs...), tlsArgs...)))
 			Expect(d.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
 				Name:         "tls",
 				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "provider-tls"}},
@@ -443,18 +441,15 @@ var _ = Describe("The default render", func() {
 			"ConfigMap/" + name,
 			"Deployment/" + name,
 			"NetworkPolicy/" + name,
+			"PodDisruptionBudget/" + name,
 			"Role/" + name,
 			"RoleBinding/" + name,
+			"Secret/" + servingCertSecret,
+			"Service/" + name,
 			"ServiceAccount/" + name,
 		}))
 	})
 })
-
-func podIP() corev1.EnvVar {
-	return corev1.EnvVar{Name: "POD_IP", ValueFrom: &corev1.EnvVarSource{
-		FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
-	}}
-}
 
 func podName() corev1.EnvVar {
 	return corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
