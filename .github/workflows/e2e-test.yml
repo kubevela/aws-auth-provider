@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/env-setup
       - uses: ./.github/actions/setup-kind-cluster
       - name: Build the image and load it into kind
@@ -32,6 +32,11 @@ jobs:
       - name: Dump pods, logs and events
         if: failure()
         run: |
+          # A failure before the kind cluster exists leaves nothing to dump.
+          if ! kubectl cluster-info >/dev/null 2>&1; then
+            echo "No cluster is reachable, so there is nothing to dump."
+            exit 0
+          fi
           kubectl get pods -A -o wide
           for ns in $(kubectl get ns -o name | cut -d/ -f2); do
             for pod in $(kubectl -n "$ns" get pods -o name); do
