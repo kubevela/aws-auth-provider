@@ -24,7 +24,7 @@ jobs:
           CGO_ENABLED=0 go test ./... -covermode=atomic -coverprofile=coverage.out
           go tool cover -func=coverage.out | tail -n 1
       - name: Upload coverage
-        uses: actions/upload-artifact@134dcf33c0b9454c4b17a936843d7e21dccdc335 # v4.3.6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4.3.6
         with:
           name: coverage
           path: coverage.out
